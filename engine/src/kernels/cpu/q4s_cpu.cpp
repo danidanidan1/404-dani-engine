@@ -278,6 +278,9 @@ const char* q4s_cpu_isa_name() {
 }
 
 void q4s_rotate_act(const float* x, float* dst, int64_t n) {
+#if STRATA_Q4S_X86
+    if (q4s_active_isa() == 2) { q4s::avx2_fwht128(x, dst, (int) n); return; }
+#endif
     strata::q4lite::cpu::fwht128(x, dst, (int) n);
 }
 
@@ -308,6 +311,9 @@ void q4s_gu_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, con
                 float* dst = ff[t0 + t];
                 const float* gt = g_buf + static_cast<size_t>(t) * nrows;
                 const float* ut = u_buf + static_cast<size_t>(t) * nrows;
+#if STRATA_Q4S_X86
+                if (isa == 2) { q4s::avx2_swiglu(gt, ut, has_sxd ? sxd + 2 * c0 : nullptr, nrows, dst + c0); continue; }
+#endif
                 if (has_sxd) {
                     for (int r = c0; r < c1; ++r) {
                         const uint16_t h16 = static_cast<uint16_t>(sxd[2 * r] | (sxd[2 * r + 1] << 8));

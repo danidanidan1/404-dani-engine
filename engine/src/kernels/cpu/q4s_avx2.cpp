@@ -137,6 +137,73 @@ void avx2_transpose_vec(const float* src, int K, float* dst) {
     }
 }
 
+void avx2_fwht128(const float* x, float* y, int K) {
+    const __m256 norm = _mm256_set1_ps(0.08838834764831845f);
+    for (int b = 0; b < K / 128; ++b) {
+        __m256 v[16];
+        for (int i = 0; i < 16; ++i) {
+            __m256 a = _mm256_loadu_ps(x + b * 128 + i * 8);
+            __m256 lo = _mm256_moveldup_ps(a), hi = _mm256_movehdup_ps(a);                          // h = 1
+            a = _mm256_blend_ps(_mm256_add_ps(lo, hi), _mm256_sub_ps(lo, hi), 0xAA);
+            lo = _mm256_shuffle_ps(a, a, 0x44); hi = _mm256_shuffle_ps(a, a, 0xEE);                  // h = 2
+            a = _mm256_blend_ps(_mm256_add_ps(lo, hi), _mm256_sub_ps(lo, hi), 0xCC);
+            lo = _mm256_permute2f128_ps(a, a, 0x00); hi = _mm256_permute2f128_ps(a, a, 0x11);        // h = 4
+            v[i] = _mm256_blend_ps(_mm256_add_ps(lo, hi), _mm256_sub_ps(lo, hi), 0xF0);
+        }
+        for (int h = 1; h < 16; h <<= 1)
+            for (int i = 0; i < 16; i += 2 * h)
+                for (int j = i; j < i + h; ++j) {
+                    const __m256 a = v[j], c = v[j + h];
+                    v[j] = _mm256_add_ps(a, c);
+                    v[j + h] = _mm256_sub_ps(a, c);
+                }
+        for (int i = 0; i < 16; ++i) _mm256_storeu_ps(y + b * 128 + i * 8, _mm256_mul_ps(v[i], norm));
+    }
+}
+
+void avx2_swiglu(const float* g, const float* u, const uint8_t* sxd, int n, float* out) {
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    alignas(32) float tg[8], tu[8], to[8];
+    alignas(16) uint16_t th[8];
+    for (int i = 0; i < n; i += 8) {
+        const int m = n - i < 8 ? n - i : 8;
+        __m256 gg, uu, d = one;
+        if (m == 8) {
+            gg = _mm256_loadu_ps(g + i); uu = _mm256_loadu_ps(u + i);
+            if (sxd) d = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxd + 2 * i)));
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                tg[k] = k < m ? g[i + k] : 0.0f; tu[k] = k < m ? u[i + k] : 0.0f;
+                th[k] = sxd && k < m ? static_cast<uint16_t>(sxd[2 * (i + k)] | (sxd[2 * (i + k) + 1] << 8)) : 0x3C00;
+            }
+            gg = _mm256_load_ps(tg); uu = _mm256_load_ps(tu);
+            if (sxd) d = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(th)));
+        }
+        // q4_expf(-g)
+        const __m256 x = _mm256_xor_ps(gg, sign);
+        const __m256 nn = _mm256_floor_ps(_mm256_fmadd_ps(x, _mm256_set1_ps(1.44269504088896341f), _mm256_set1_ps(0.5f)));
+        const __m256 mn = _mm256_xor_ps(nn, sign);
+        __m256 r = _mm256_fmadd_ps(mn, _mm256_set1_ps(0.693359375f), x);
+        r = _mm256_fmadd_ps(mn, _mm256_set1_ps(-2.12194440e-4f), r);
+        __m256 y = _mm256_set1_ps(1.9875691500E-4f);
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.3981999507E-3f));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(8.3334519073E-3f));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1665795894E-2f));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666665459E-1f));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(5.0000001201E-1f));
+        y = _mm256_add_ps(_mm256_fmadd_ps(y, _mm256_mul_ps(r, r), r), one);
+        const __m256i sc = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(nn), _mm256_set1_epi32(127)), 23);
+        y = _mm256_mul_ps(y, _mm256_castsi256_ps(sc));
+        y = _mm256_blendv_ps(y, _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000)), _mm256_cmp_ps(x, _mm256_set1_ps(88.7228f), _CMP_GT_OQ));
+        y = _mm256_blendv_ps(y, _mm256_setzero_ps(), _mm256_cmp_ps(x, _mm256_set1_ps(-87.3365f), _CMP_LT_OQ));
+        y = _mm256_blendv_ps(y, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+        __m256 o = _mm256_mul_ps(_mm256_div_ps(gg, _mm256_add_ps(one, y)), uu);
+        if (sxd) o = _mm256_div_ps(o, d);
+        if (m == 8) _mm256_storeu_ps(out + i, o);
+        else { _mm256_store_ps(to, o); for (int k = 0; k < m; ++k) out[i + k] = to[k]; }
+    }
+}
+
 void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
                    int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
                    int out_row_base) {

@@ -19,5 +19,8 @@ void avx2_transpose_vec(const float* src, int K, float* dst);
 void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
                    int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
                    int out_row_base);
+/// 404-dani: q4lite::cpu::fwht128 (per 128-block; x == y allowed) and q4_swiglu(g, u) [/ half_to_float(sxd)], bit for bit
+void avx2_fwht128(const float* x, float* y, int K);
+void avx2_swiglu(const float* g, const float* u, const uint8_t* sxd /* fp16, or null */, int n, float* out);
 
 }  // namespace strata::kernels::cpu::q4s
