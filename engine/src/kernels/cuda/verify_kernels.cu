@@ -1620,17 +1620,24 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
-    long long kd = -1;
+    // 404-dani: a source address may carry its blob's own size in bits 48-63 (units of 256 bytes; 0 = the full `per`).
+    // The blobs lie end to end in the index space, so every thread keeps the same share of the bytes.
+    const int nb = *n;
+    int k = -1;
+    long long beg = 0, end = 0;
     uint4* d = nullptr;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
-            kd = k;
+    const uint4* s = nullptr;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;; i += (long long) gridDim.x * blockDim.x) {
+        while (i >= end) {
+            if (++k >= nb) return;
+            const unsigned long long a = src[k];
+            const long long units = (long long) (a >> 48);
+            beg = end;
+            end += units != 0 ? units * 16 : per;
+            s = (const uint4*) (a & 0xffffffffffffull);
             d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
         }
-        d[off] = ((const uint4*) src[k])[off];
+        d[i - beg] = s[i - beg];
     }
 }
 

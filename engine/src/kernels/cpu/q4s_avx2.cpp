@@ -17,6 +17,81 @@ namespace strata::kernels::cpu::q4s {
 
 namespace {
 #include "q4s_unpack.inl"
+
+static inline __m128i _mm_loadh_epi64_compat(const uint8_t* lo, const uint8_t* hi) {
+    return _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double*>(lo)), reinterpret_cast<const double*>(hi)));
+}
+static inline void q4s_copy4(int32_t* d, const uint8_t* s) { *d = _mm_cvtsi128_si32(_mm_loadu_si32(s)); }
+
+// 404-dani: one superblock's 256 codes as bytes in weight order (AVX2; the codes of the Compact build: 1, 3, 4, 7).
+static inline void q4s_codes_avx2(int code, const uint8_t* pl, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p,
+                                  int8_t* q /* 264, 32-byte aligned */) {
+    if (code == 1) {
+        for (int k = 0; k < 52; ++k) {
+            const uint64_t v = tab.s15_u64[pl[k]];   // 5 signed trits in the low 5 bytes; the next store writes over the rest
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(q + 5 * k), _mm_cvtsi64_si128(static_cast<long long>(v)));
+        }
+        return;
+    }
+    const __m256i bits = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+    if (code == 7) {
+        const __m256i pick = _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7, 7);
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t* p = pl + 8 * i;
+            const __m128i a = _mm_loadh_epi64_compat(e8p + 8 * p[0], e8p + 8 * p[2]);
+            const __m128i b = _mm_loadh_epi64_compat(e8p + 8 * p[4], e8p + 8 * p[6]);
+            const __m256i mag = _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+            const __m256i sg = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))), pick);
+            const __m256i m = _mm256_cmpeq_epi8(_mm256_and_si256(sg, bits), bits);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(q + 32 * i), _mm256_sub_epi8(_mm256_xor_si256(mag, m), m));
+        }
+        return;
+    }
+    if (code == 4) {
+        const __m256i lo = _mm256_set1_epi16(0x0F0F);
+        for (int i = 0; i < 8; ++i) {
+            const __m256i w = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 16 * i)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(q + 32 * i), _mm256_and_si256(_mm256_or_si256(w, _mm256_slli_epi16(w, 4)), lo));
+        }
+        return;
+    }
+    // code 3: 2 low bits per weight, then one high bit per weight
+    const __m256i pick = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i m1 = _mm256_set1_epi32(0x000F000F), m2 = _mm256_set1_epi32(0x03030303), four = _mm256_set1_epi8(4);
+    for (int i = 0; i < 8; ++i) {
+        __m256i w = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(pl + 8 * i)));
+        w = _mm256_and_si256(_mm256_or_si256(w, _mm256_slli_epi32(w, 12)), m1);
+        w = _mm256_and_si256(_mm256_or_si256(w, _mm256_slli_epi32(w, 6)), m2);
+        int32_t h4;
+        q4s_copy4(&h4, pl + 64 + 4 * i);
+        const __m256i hb = _mm256_shuffle_epi8(_mm256_set1_epi32(h4), pick);
+        const __m256i h = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hb, bits), bits), four);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q + 32 * i), _mm256_or_si256(w, h));
+    }
+}
+
+// q[8 l + j] -> t[32 j + l]: the order avx2_transpose_vec gives the activations
+static inline void q4s_transpose_codes_avx2(const int8_t* q, int8_t* t) {
+    const __m256i pair = _mm256_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+    __m256i a[8], b[8], c[8];
+    for (int i = 0; i < 8; ++i)
+        a[i] = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(q + 16 * i))),
+                                                           _mm_load_si128(reinterpret_cast<const __m128i*>(q + 128 + 16 * i)), 1), pair);
+    for (int i = 0; i < 4; ++i) {
+        b[2 * i] = _mm256_unpacklo_epi16(a[2 * i], a[2 * i + 1]);
+        b[2 * i + 1] = _mm256_unpackhi_epi16(a[2 * i], a[2 * i + 1]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        c[4 * i + 0] = _mm256_unpacklo_epi32(b[4 * i], b[4 * i + 2]);
+        c[4 * i + 1] = _mm256_unpackhi_epi32(b[4 * i], b[4 * i + 2]);
+        c[4 * i + 2] = _mm256_unpacklo_epi32(b[4 * i + 1], b[4 * i + 3]);
+        c[4 * i + 3] = _mm256_unpackhi_epi32(b[4 * i + 1], b[4 * i + 3]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(t + 64 * i), _mm256_unpacklo_epi64(c[i], c[4 + i]));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(t + 64 * i + 32), _mm256_unpackhi_epi64(c[i], c[4 + i]));
+    }
+}
 }  // namespace
 
 void avx2_transpose_vec(const float* src, int K, float* dst) {
@@ -70,6 +145,7 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
     const __m256 vhalf = _mm256_set1_ps(half);
 
     alignas(32) int32_t qt[8][32];
+    alignas(32) int8_t qb[288], tb[256];
     __m256 acc[16][4];
 
     for (int r = r0; r < r1; ++r) {
@@ -90,15 +166,26 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
                 _mm256_set1_ps(D * tab.div255[blk[4]]),
                 _mm256_set1_ps(D * tab.div255[blk[5]]),
             };
-            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
-
             __m256 qf[4][8];
+            if (code == 1 || code == 7 || code == 3 || code == 4) {
+                q4s_codes_avx2(code, blk + 6, tab, e8p, qb);
+                q4s_transpose_codes_avx2(qb, tb);
+                _mm_prefetch(reinterpret_cast<const char*>(blk + 768), _MM_HINT_T0);
+                for (int j = 0; j < 8; ++j)
+                    for (int g = 0; g < 4; ++g) {
+                        __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(tb + 32 * j + 8 * g))));
+                        if (has_half) v = _mm256_sub_ps(v, vhalf);
+                        qf[g][j] = v;
+                    }
+            } else {
+            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
             for (int g = 0; g < 4; ++g) {
                 for (int j = 0; j < 8; ++j) {
                     __m256 v = _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(&qt[j][g * 8])));
                     if (has_half) v = _mm256_sub_ps(v, vhalf);
                     qf[g][j] = v;
                 }
+            }
             }
             const int sb_off = sb * 256;
             for (int t = 0; t < nt; ++t) {

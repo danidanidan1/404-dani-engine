@@ -6178,6 +6178,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int64_t i0 = pcie_i0[q];
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
+#if defined(STRATA_HAVE_Q4S)
+            // 404-dani: experts of a Q4S layer differ in size: the copy kernel moves this one's bytes, not the layer's largest
+            if (P.pcie_mode == 2 && lay.sk && P.ptr2[q] != 0 && (P.ptr2[q] >> 48) == 0)
+                P.ptr2[q] |= (unsigned long long) ((lay.blob_bytes(d.layers, ids[i0]) + 255) / 256) << 48;
+#endif
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -6213,9 +6218,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else continue;
                 for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
             }
+#if defined(STRATA_HAVE_Q4S)
+            if (lay.sk && d.cache_slot_off != nullptr) nv = nc;   // each candidate looks for its own victim below
+#endif
             for (int j = 0; j < nc && j < nv; ++j) {
                 const int q = cq[j];
-                const int32_t e = ids[pcie_i0[q]], v = vic[j];
+                const int32_t e = ids[pcie_i0[q]];
+                int32_t v = vic[j];
+#if defined(STRATA_HAVE_Q4S)
+                if (lay.sk && d.cache_slot_off != nullptr) {
+                    // 404-dani: a slot is as big as the expert it was made for; a larger blob would run over its neighbour.
+                    // The least-routed resident expert whose slot holds this one.
+                    const uint64_t need = (lay.blob_bytes(d.layers, e) + 255) / 256 * 256;
+                    v = -1;
+                    for (int32_t c = 0; c < (int32_t) d.n_expert; ++c) {
+                        const int32_t sl = d.res_mut[lb + (size_t) c];
+                        if (sl < 0 || d.fetch_mark[(size_t) c] != 0 || (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) c] != 0)) continue;
+                        if (v >= 0 && use[c] >= use[v]) continue;
+                        if (d.cache == nullptr || d.cache->slot_capacity(sl) < need) continue;
+                        v = c;
+                    }
+                    if (v < 0 || use[e] < use[v] + d.fetch_margin) continue;
+                } else
+#endif
                 if (use[e] < use[v] + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
