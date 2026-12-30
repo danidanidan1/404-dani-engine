@@ -5,6 +5,10 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#include "strata/kernels/q4s_expert.hpp"
+#endif
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -20,6 +24,19 @@ namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
 constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
+
+#if defined(STRATA_HAVE_Q4S)
+// 404-dani: a .strata v1.1/v1.2 layer (Compact / Balanced): its kernels read FWHT-128 floats, not q8_1 rows.
+template <class F> bool fmt_q4s(const F& f) { return f.gu_type == kNativeTypeQ4s && f.d_type == kNativeTypeQ4s; }
+bool any_q4s() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native) return false;
+    for (const auto& f : lay.fmt) if (fmt_q4s(f)) return true;
+    return false;
+}
+#else
+bool any_q4s() { return false; }
+#endif
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -220,9 +237,19 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
-    const size_t scratch = std::max<size_t>(
+    size_t scratch = std::max<size_t>(
         (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
         strata::kernels::native_expert_scratch_bytes(CAP, FF));
+    const bool q4s = any_q4s();
+#if defined(STRATA_HAVE_Q4S)
+    if (q4s) {
+        scratch = std::max<size_t>(scratch, strata::kernels::q4s_expert_scratch_bytes(CAP, FF));
+        if (!strata::kernels::q4s_init(device)) {
+            err = "CUDA" + std::to_string(device) + " experts: the Q4S tables could not be loaded";
+            close(); return false;
+        }
+    }
+#endif
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
@@ -235,7 +262,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
-        (!strata::kernels::cpu::hadamard_spec().any() ||
+        ((!q4s && !strata::kernels::cpu::hadamard_spec().any()) ||
          check(cudaMalloc((void**) &d_xr_, (size_t) CAP * H * sizeof(float)), "rotated input", err, device));
     if (!allocated) { close(); return false; }
     if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
@@ -348,6 +375,14 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (lay.native) {
         const auto& fmt = lay.fmt[(size_t) layer];
         const float* xe = zero_copy_ ? z_x_ : d_x_;
+#if defined(STRATA_HAVE_Q4S)
+        if (fmt_q4s(fmt)) {
+            strata::kernels::q4s_fwht128(xe, d_xr_, (int) n_tok, (int) H, s);
+            strata::kernels::q4s_expert_grouped(d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_, (int64_t) dst_.size(),
+                                                d_xr_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_,
+                                                (int) fmt.n_embd, (int) fmt.n_ff, s);
+        } else {
+#endif
         if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
             strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
             xe = d_xr_;
@@ -357,6 +392,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+#if defined(STRATA_HAVE_Q4S)
+        }
+#endif
     } else {
         strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,

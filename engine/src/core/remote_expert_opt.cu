@@ -155,6 +155,15 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     }
     struct Swap { float gain; int32_t layer, in, out; };
     std::string err;
+    // 404-dani: experts of one Q4S layer differ in size, so a blob only goes to a slot it fits
+    auto blob_bytes = [&](int32_t l, int32_t e) -> uint64_t {
+#if defined(STRATA_HAVE_Q4S)
+        return lay.blob_bytes(l, e);
+#else
+        (void) e;
+        return lay.blob_bytes(l);
+#endif
+    };
     for (auto& p : peers_) {
         auto& r = *p.remote;
         std::vector<Swap> swaps;
@@ -177,6 +186,12 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
             for (size_t i = 0; i < n; ++i) {
                 if (victims[i].first > primary_cold) break;
                 if (candidates[i].first < victims[i].first + 1.5f) break;
+                // the coldest remaining victim whose slot is big enough
+                size_t v = i;
+                while (v < n && blob_bytes(l, candidates[i].second) >
+                                    (uint64_t) r.cache_.slot_capacity(r.cache_.slot_of(l, victims[v].second))) ++v;
+                if (v >= n || victims[v].first > primary_cold || candidates[i].first < victims[v].first + 1.5f) continue;
+                std::swap(victims[i], victims[v]);
                 swaps.push_back({candidates[i].first - victims[i].first, l, candidates[i].second, victims[i].second});
             }
         }
@@ -187,7 +202,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         for (const auto& s : swaps) {
             const uint8_t* in_blob = source.blob(s.layer, s.in);
             if (!r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
-                                    r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) return false;
+                                    r.stream_, err, (int64_t) blob_bytes(s.layer, s.in))) return false;
             source.note_async_read(in_blob, r.stream_);   // #1237
         }
         if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
