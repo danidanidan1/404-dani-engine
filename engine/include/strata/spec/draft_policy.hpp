@@ -352,6 +352,7 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
+    bool width_due(int t) const;           // 404-dani STRATA_SPEC_SHAPE
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
 
     int max_t_;
