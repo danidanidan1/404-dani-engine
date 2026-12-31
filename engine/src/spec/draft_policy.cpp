@@ -513,12 +513,14 @@ double DraftPolicy::lookup_rate(int match) const {
 // 404-dani STRATA_SPEC_SHAPE=1: the price of a window size is its shape times how dear rounds are right now (text type, experts in
 // the cache).  Upstream only the size that runs learns the second part, so a size priced while the cache was cold is never chosen again:
 // a list edit stayed at 5 rows for 28 rounds with every draft accepted.
-static bool shape_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_SPEC_SHAPE"); return v != nullptr && v[0] == '1'; }();
-    return on;
+// 1 = both, 2 = the retries alone.  A retry that is not cheaper doubles the wait for the next one (up to kStaleRounds).
+static int shape_mode() {
+    static const int m = [] { const char* v = std::getenv("STRATA_SPEC_SHAPE"); return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0; }();
+    return m;
 }
+static bool shape_on() { return shape_mode() == 1; }
 bool DraftPolicy::width_due(int t) const {
-    return shape_on() && !fixed_ && t >= 1 && t <= max_t_ && allowed(t) && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > 12.0;
+    return shape_mode() > 0 && !fixed_ && t >= 1 && t <= max_t_ && allowed(t) && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > retry_rounds(t);
 }
 
 double DraftPolicy::cost_ms(int t) const {
@@ -752,7 +754,11 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     if (round_ms > 0 && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        if (width_due(t) && round_ms < cost_[bk_][t]) alpha = 0.7;   // 404-dani: a retry that is cheaper is the better price (as reprice())
+        if (!lookup && width_due(t)) {
+            const bool cheaper = round_ms < 0.97 * cost_[bk_][t];
+            retry_[bk_][t] = cheaper ? kRetryMin : std::min(2.0 * retry_rounds(t), kStaleRounds);
+            if (cheaper) alpha = 0.7;
+        }   // 404-dani: a retry that is cheaper is the better price (as reprice())
         if (shape_on() && cost_n_[bk_][t] > 0 && cost_[bk_][t] > 0) {   // 404-dani: the other sizes follow this one's change
             const double f = 1.0 + kCostAlpha * (std::clamp(round_ms / cost_[bk_][t], 0.5, 2.0) - 1.0);
             for (int u = 1; u <= kMaxT; ++u)
@@ -1078,7 +1084,7 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
         // a width not measured yet is tried a few times when the chain is likely to hold that far
         if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15) st.best_rows = rows;
         // 404-dani: ... and a wider one not run for a while is measured again when this chain is nearly sure to hold
-        if (width_due(rows) && st.q >= 0.7) st.best_rows = rows;
+        if (width_due(rows) && st.q >= 0.8) st.best_rows = rows;
     }
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
@@ -1086,7 +1092,7 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
     const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
     return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15) ||
-           (width_due(rows + 1) && st.q * a >= 0.7) || (rows + 2 <= cap && width_due(rows + 2) && st.q * a * a >= 0.7);
+           (width_due(rows + 1) && st.q * a >= 0.8) || (rows + 2 <= cap && width_due(rows + 2) && st.q * a * a >= 0.8);
 }
 
 double DraftPolicy::chain_rate(int match) const {

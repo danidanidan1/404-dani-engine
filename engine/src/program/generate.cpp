@@ -23676,11 +23676,16 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
+        // 404-dani STRATA_LOOKUP_SKIP_DRAFT=N: with a lookup match of N tokens or more whose kind has been holding, the next window
+        // is the lookup's; the drafter then runs one step (its K/V must follow the text anyway) instead of its whole chain
+        const int lk_skip_min = [] { const char* v = std::getenv("STRATA_LOOKUP_SKIP_DRAFT"); return v != nullptr ? std::atoi(v) : 0; }();
+        bool lk_skip = false;
+        int64_t lk_skipped = 0;
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
                 chain_rows = chain_st.best_rows;
-                return k;
+                return k && !lk_skip;
             });
         { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
@@ -37389,6 +37394,12 @@ int main(int argc, char** argv) {
 #endif
                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);
                 auto draft_mtp_only = [&]() -> bool {
+                    lk_skip = false;
+                    if (lk_skip_min > 0 && o.suffix_draft > 0 && spec_cost && !gated_proposal && !active_mtp().prob()) {
+                        const int k = sfx_propose_once(S_look - 1);
+                        lk_skip = k >= 7 && sfx_cached_match >= lk_skip_min && policy.lookup_rate(sfx_cached_match) >= 0.9;
+                        lk_skipped += lk_skip ? 1 : 0;
+                    }
                     if (!srv_mtp_tree) {
                         return active_mtp().draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                               nullptr, gated_proposal ? &generation : nullptr);
@@ -37738,6 +37749,10 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
+            }
+            if (lk_skip_min > 0 && lk_skipped > 0) {
+                std::fprintf(stderr, "strata lookup skip: %lld draft chains cut to one step\n", (long long) lk_skipped);
+                lk_skipped = 0;
             }
             if (rm_on && rm_rounds > 0) {
                 std::fprintf(stderr, "strata route memory: %lld rounds, %lld coming tokens, %lld with known routes, %lld routes not in VRAM yet\n",

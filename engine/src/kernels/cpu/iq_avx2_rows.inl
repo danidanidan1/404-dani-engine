@@ -181,10 +181,8 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
             _mm256_store_si256((__m256i*) gi, _mm256_and_si256(q2, m511));
             for (int h = 0; h < 4; ++h) {   // the four 32-value halves of this group
                 const int H = 4 * jj + h;   // global half index -> scales byte pair
-                const __m256i g = _mm256_set_epi64x((long long) iq2xs_grid[gi[4 * h + 3]],
-                                                   (long long) iq2xs_grid[gi[4 * h + 2]],
-                                                   (long long) iq2xs_grid[gi[4 * h + 1]],
-                                                   (long long) iq2xs_grid[gi[4 * h]]);
+                const __m256i g = load4_u64(&iq2xs_grid[gi[4 * h]], &iq2xs_grid[gi[4 * h + 1]], &iq2xs_grid[gi[4 * h + 2]],
+                                            &iq2xs_grid[gi[4 * h + 3]]);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(
                     _mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);

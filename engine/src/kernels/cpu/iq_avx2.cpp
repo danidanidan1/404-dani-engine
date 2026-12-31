@@ -195,6 +195,24 @@ inline void rows_ahead(const uint8_t* blk, int pf) {
     _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
 }
 
+// 404-dani: four 8-byte (eight 4-byte) table entries into one register with broadcast loads and blends.  _mm256_set_epi64x of memory
+// operands compiles to vmovq / vpinsrq / vinserti128, all but the first load on port 5 of Haswell..Skylake: 7 port-5 uops a register, two
+// registers a half in IQ2_XXS, which made port 5 the limit (~15 cycles per 32 values).  A vpbroadcastq/d from memory needs a load port
+// only and vpblendd runs on any vector port.  The same bytes in the same places.
+inline __m256i load4_u64(const void* a, const void* b, const void* c, const void* d) {
+    const __m256i ab = _mm256_blend_epi32(_mm256_castpd_si256(_mm256_broadcast_sd((const double*) a)),
+                                          _mm256_castpd_si256(_mm256_broadcast_sd((const double*) b)), 0x0c);
+    const __m256i cd = _mm256_blend_epi32(_mm256_castpd_si256(_mm256_broadcast_sd((const double*) c)),
+                                          _mm256_castpd_si256(_mm256_broadcast_sd((const double*) d)), 0xc0);
+    return _mm256_blend_epi32(ab, cd, 0xf0);
+}
+inline __m256i bc32(const void* p) { return _mm256_castps_si256(_mm256_broadcast_ss((const float*) p)); }
+inline __m256i load8_u32(const void* a, const void* b, const void* c, const void* d, const void* e, const void* f, const void* g, const void* h) {
+    const __m256i ab = _mm256_blend_epi32(bc32(a), bc32(b), 0x02), cd = _mm256_blend_epi32(bc32(c), bc32(d), 0x08);
+    const __m256i ef = _mm256_blend_epi32(bc32(e), bc32(f), 0x20), gh = _mm256_blend_epi32(bc32(g), bc32(h), 0x80);
+    return _mm256_blend_epi32(_mm256_blend_epi32(ab, cd, 0x0c), _mm256_blend_epi32(ef, gh, 0xc0), 0xf0);
+}
+
 // ---- per format: one 32-value half (values 64*j + 32*half .. +31) -> grid magnitudes, sign vector, scales
 template <int TY> struct Fmt32;
 
@@ -204,10 +222,8 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t w0 = u32(q), w1 = u32(q + 4);
-        g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
-                              (long long) iq2xxs_grid[(w0 >> 8) & 255], (long long) iq2xxs_grid[w0 & 255]);
-        sgn = _mm256_set_epi64x((long long) even_signs.v[(w1 >> 21) & 127], (long long) even_signs.v[(w1 >> 14) & 127],
-                                (long long) even_signs.v[(w1 >> 7) & 127], (long long) even_signs.v[w1 & 127]);
+        g = load4_u64(&iq2xxs_grid[w0 & 255], &iq2xxs_grid[(w0 >> 8) & 255], &iq2xxs_grid[(w0 >> 16) & 255], &iq2xxs_grid[w0 >> 24]);
+        sgn = load4_u64(&even_signs.v[w1 & 127], &even_signs.v[(w1 >> 7) & 127], &even_signs.v[(w1 >> 14) & 127], &even_signs.v[(w1 >> 21) & 127]);
         sc = sc32(2 * (int) (w1 >> 28) + 1);
     }
 };
@@ -219,8 +235,7 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
         uint16_t v[8];
         std::memcpy(v, b + 2 + 16 * j, 16);
         const int o = 4 * half;
-        g = _mm256_set_epi64x((long long) iq2xs_grid[v[o + 3] & 511], (long long) iq2xs_grid[v[o + 2] & 511],
-                              (long long) iq2xs_grid[v[o + 1] & 511], (long long) iq2xs_grid[v[o] & 511]);
+        g = load4_u64(&iq2xs_grid[v[o] & 511], &iq2xs_grid[v[o + 1] & 511], &iq2xs_grid[v[o + 2] & 511], &iq2xs_grid[v[o + 3] & 511]);
         uint32_t s = 0;
         for (int l = 0; l < 4; ++l) s |= (uint32_t) ksigns_iq2xs[v[o + l] >> 9] << (8 * l);
         sgn = sgn_vec(s);
@@ -237,7 +252,7 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
         alignas(16) uint16_t sp[8];
         grid_indices(b + 2 + 8 * j + 4 * half, hi_spread.iq2s[b[66 + 2 * j + half]], sp);
         g = _mm256_set_epi64x((long long) iq2s_grid[sp[3]], (long long) iq2s_grid[sp[2]],
-                              (long long) iq2s_grid[sp[1]], (long long) iq2s_grid[sp[0]]);
+                              (long long) iq2s_grid[sp[1]], (long long) iq2s_grid[sp[0]]);   // (load4_u64 measured slower here)
         sgn = sgn_vec_at(b + 2 + 32 + 8 * j + 4 * half);
         sc = scale_vec(scale_vecs.s16[b[74 + 2 * j + half]]);
     }
@@ -248,11 +263,10 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
-        g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
-                             (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        g = load8_u32(&iq3xxs_grid[q[0]], &iq3xxs_grid[q[1]], &iq3xxs_grid[q[2]], &iq3xxs_grid[q[3]],
+                      &iq3xxs_grid[q[4]], &iq3xxs_grid[q[5]], &iq3xxs_grid[q[6]], &iq3xxs_grid[q[7]]);
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
-        sgn = _mm256_set_epi64x((long long) even_signs.v[(w >> 21) & 127], (long long) even_signs.v[(w >> 14) & 127],
-                                (long long) even_signs.v[(w >> 7) & 127], (long long) even_signs.v[w & 127]);
+        sgn = load4_u64(&even_signs.v[w & 127], &even_signs.v[(w >> 7) & 127], &even_signs.v[(w >> 14) & 127], &even_signs.v[(w >> 21) & 127]);
         sc = scale_vec(scale_vecs.s32[w >> 28]);
     }
 };
@@ -265,8 +279,8 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
         const uint32_t h = b[66 + 2 * j + half];
         alignas(16) uint16_t sp[8];
         grid_indices(q, hi_spread.iq3s[h], sp);
-#define G3(k) (int) iq3s_grid[sp[k]]
-        g = _mm256_set_epi32(G3(7), G3(6), G3(5), G3(4), G3(3), G3(2), G3(1), G3(0));
+#define G3(k) &iq3s_grid[sp[k]]
+        g = load8_u32(G3(0), G3(1), G3(2), G3(3), G3(4), G3(5), G3(6), G3(7));
 #undef G3
         sgn = sgn_vec_at(b + 74 + 8 * j + 4 * half);
         const uint8_t s = b[106 + j];
