@@ -1,3 +1,5 @@
+> **This is a tuned copy of [Strata](https://github.com/Niko1221/Strata) by Niko1221, not the original.** What is different and the measured speeds: [404-DANI.md](404-DANI.md). For the original, support and updates go to Strata.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
