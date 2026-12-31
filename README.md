@@ -1,4 +1,6 @@
-> **This is a tuned copy of [Strata](https://github.com/Niko1221/Strata) by Niko1221, not the original.** What is different and the measured speeds: [404-DANI.md](404-DANI.md). For the original, support and updates go to Strata.
+> ### 404 Dani engine: Qwen4 35B on one 8 GB graphics card
+> A tuned copy of [Strata](https://github.com/Niko1221/Strata) by Niko1221. **Start here: [the guide](404/README.md)** · [ghidul în română](404/README.ro.md), with speeds, every step and what each setting does.
+> Below is the original Strata README; its downloads and support belong to the original project.
 
 <p align="center">
   <picture>

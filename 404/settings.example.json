@@ -1,0 +1,14 @@
+{
+  "engine": "C:/404/engine/strata.exe",
+  "strata_terminal": "C:/404/404-dani-engine/terminal",
+  "python": "",
+  "model": "C:/404/model",
+  "ple": "C:/404/download/Qwen4-35B-A3B-PLE-Q4.gguf",
+  "expert_profile": "C:/404/profile.bin",
+  "context": "64k",
+  "expert_slots": 5000,
+  "vram_reserve_mib": 0,
+  "workers": 0,
+  "gpu": "",
+  "port": 8091
+}
