@@ -37194,6 +37194,7 @@ int main(int argc, char** argv) {
                     if (active_mtp().top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 drive.d.route_on = false;
+                ver.hybrid_check();
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;

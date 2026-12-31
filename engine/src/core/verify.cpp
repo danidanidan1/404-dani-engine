@@ -865,6 +865,10 @@ const int64_t g_test_stall = [] {
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
+bool hybrid_hits_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HYBRID_HITS"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 const unsigned long long g_split_wait_ns = [] {
     const char* e = std::getenv("STRATA_SPLIT_WAIT_MS");
     return (unsigned long long) (e != nullptr ? std::atoll(e) : 30000) * 1000000ull;
@@ -1767,7 +1771,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
             hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         }
-        plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+        plan_ = b.take<int32_t>(3 * ((uint64_t) plan_i32_ + 16));   // 404-dani: the third is the card's own hit plan (hybrid_hits)
         // refresh_ar() can switch to misses after a prompt loan, shrink or swap.
         // Reserve their slots before serving, even when every expert starts in VRAM.
         staging_ = b.take<uint8_t>(pf_alias_verify_staging_bytes(staging_blobs_, strata::kernels::cpu::expert_layout().max_blob));
@@ -2101,7 +2105,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #else
     layer_ar_env_on_ = strata::core::verify_layer_ar_env_on(std::getenv("STRATA_VERIFY_LAYER_AR"));
     layer_ar_pdl_env_on_ = strata::core::verify_layer_ar_pdl_env_on(std::getenv("STRATA_VERIFY_LAYER_AR_PDL"));
-    if (layer_ar_env_on_ && hits.slot_off != nullptr && hits.n_slots > 0 && slot_off_d_ == nullptr) {
+    if ((layer_ar_env_on_ || hybrid_hits_on()) && hits.slot_off != nullptr && hits.n_slots > 0 && slot_off_d_ == nullptr) {
         if (cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) != cudaSuccess ||
             cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                        cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -5242,6 +5246,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         bool routed_ok = true;
 #endif
+        const int32_t *g_dst = p_dst, *g_tok = p_tok;   // the plan `grouped` reads its entries from (hybrid_hits: the card's own)
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
             if (lay.native) {
@@ -5253,7 +5258,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const auto& route = vram ? block.resident_route : block.staged_route;
                     if (route.direct()) {
                         const bool bound = op.all_resident == layer_ar_here && op.rows == n && op.geometry.routes == K;
-                        if (!bound || !cuda_provider::launch_routed(route, L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                        if (!bound || !cuda_provider::launch_routed(route, L, gp, gs, gn, g_dst, g_tok, cap, cap,
                                                                  x, hit_scratch_, dst_buf, cs, gy)) {
                             routed_ok = false;
                             return;
@@ -5261,12 +5266,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #endif
-                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy);
+                    native_expert_grouped(L, gp, gs, gn, g_dst, g_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy);
                 };
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];
                 if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
-                    strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                    strata::kernels::q4s_expert_grouped(gp, gs, gn, g_dst, g_tok, cap, cap,
                                                         nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
                                                         (int) f.n_embd, (int) f.n_ff, cs, gy);
                 } else {
@@ -5297,7 +5302,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 launch_native(L);
 #endif
             } else {
-                moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
+                moe_grouped_s2_window(gp, gs, gn, g_dst, g_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
             }
         };
@@ -5378,6 +5383,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
         } else {
             const bool use_skip = device_plan_ || dev_pcie;
+            // 404-dani STRATA_HYBRID_HITS=1: the card plans the experts it holds itself and starts them at once; the host's
+            // plan (the same hits in the same order, then the PCIe share) is awaited on the PCIe branch meanwhile.  The first
+            // token group only: the host's admissions in this layer (STRATA_ADAPT_FETCH) may re-use a slot the second would read.
+            const bool hybrid = hybrid_hits_on() && pcie_fetch_ov && !use_skip && !remote_opt_ && !always_publish_ && !tree_rec_ &&
+                                !batch_rec_ && grp == 0 && hits_.d_res != nullptr && peer_ == nullptr && n * (int) K <= 64 &&
+                                (slot_off_d_ != nullptr || hits_.slot_off == nullptr);
             if (dev_pcie)
                 strata::dispatch::notef("experts layer: partial residency, device_pcie_fill=1 (max_m=%ld, pcie_mode=%ld)", (long) dev_pcie_max_m, (long) sink_.pcie_mode);
             else
@@ -5386,7 +5397,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
+                if (hybrid) {
+                    // the wait for the host's plan and its copy run on the PCIe branch below, beside the hits
+                } else if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
@@ -5437,6 +5450,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: PCIe fetch overlap branch could not fork";
                     return false;
                 }
+                int32_t* const plh = plan_ + (size_t) 2 * (size_t) (plan_i32_ + 16);
+                if (hybrid) {
+                    wait_flag_ge(m_flagA_, ring, pcie_cs_);
+                    copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, pcie_cs_);
+                    resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob, plh, (long long) max_t_ * K, cs);
+                }
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, pcie_cs_, p_dst2,
                             pcie_fetch_ctas);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), pcie_cs_,
@@ -5446,6 +5466,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: PCIe fetch overlap branch could not join";
                     return false;
                 }
+                if (hybrid) {
+                    g_dst = plh + 4 + capx + 1;
+                    g_tok = g_dst + capx;
+                    grouped((const unsigned long long*) (plh + ptr_off), plh + 4, plh, 0, hit_out, true);
+                    g_dst = p_dst;
+                    g_tok = p_tok;
+                } else
                 grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                 stamp(l, 20, grp);
                 // Under pcie_mode == 2 (no copy-engine DMA; m_bal_ == nullptr), flagB carries no additional data
@@ -7997,6 +8024,26 @@ bool Verifier::capture_commit_tree(std::string& err) {
     cudaGraphDestroy(graph);
     return made;
 #endif
+}
+
+// 404-dani STRATA_HYBRID_CHECK=1: after a window of one group, the last layer's two plans must name the same hits.
+void Verifier::hybrid_check() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HYBRID_CHECK"); return v != nullptr && v[0] == '1'; }();
+    if (!on || !hybrid_hits_on() || last_t_ < 1 || last_t_ > strata::kernels::kVerifyNarrowT || plan_ == nullptr) return;
+    static int64_t seen = 0, bad = 0, hits = 0;
+    std::vector<int32_t> a((size_t) plan_i32_), b((size_t) plan_i32_);
+    if (cudaMemcpy(a.data(), plan_, a.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(b.data(), plan_ + (size_t) 2 * (size_t) (plan_i32_ + 16), b.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    const int64_t capx = (int64_t) max_t_ * ss_->k, ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const int32_t ng = b[0], ne = b[1];
+    bool same = a[0] == ng && ng >= 0 && ng <= capx && ne >= 0 && ne <= capx && a[1] >= ne;
+    for (int32_t i = 0; same && i < ng; ++i)
+        same = a[(size_t) (4 + i)] == b[(size_t) (4 + i)] && std::memcmp(&a[(size_t) (ptr_off + 2 * i)], &b[(size_t) (ptr_off + 2 * i)], 8) == 0;
+    for (int32_t i = 0; same && i < ne; ++i)
+        same = a[(size_t) (4 + capx + 1 + i)] == b[(size_t) (4 + capx + 1 + i)] && a[(size_t) (4 + 2 * capx + 1 + i)] == b[(size_t) (4 + 2 * capx + 1 + i)];
+    ++seen; bad += same ? 0 : 1; hits += ne;
+    if (seen % 200 == 0 || (!same && bad <= 5))
+        std::fprintf(stderr, "strata hybrid hits: %lld windows checked, %lld differ (%lld hit rows)%s\n", (long long) seen, (long long) bad, (long long) hits, same ? "" : " <- MISMATCH");
 }
 
 bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
