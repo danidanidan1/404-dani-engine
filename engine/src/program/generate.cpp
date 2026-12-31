@@ -163,6 +163,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
+#include "strata/core/mtp_tree_switch.hpp"
 #include "strata/core/draft_cap.hpp"
 #include "strata/kernels/r9700_suffix_sam.hpp"
 #endif
@@ -19429,7 +19430,7 @@ int main(int argc, char** argv) {
         bool serve_ubtree_ready = false;
         if (!use_df2 && use_mtp && !multi_gpu && n_stages == 1 &&
             (!ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr)) &&
-            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false)) {
+            strata::core::mtp_tree_on()) {
             serve_ubtree_ready = true;
 #if defined(STRATA_HAVE_Q4S)
             if (!o.pack.empty()) {
@@ -19443,7 +19444,7 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            std::fprintf(stderr, "strata serve: R9700 MTP-Only Top-4 Comb Tree%d + multi-node suffix active (0-ULP QSA/GDN)\n",
+            std::fprintf(stderr, "strata serve: MTP-only top-4 comb Tree%d + multi-node suffix active (0-ULP QSA/GDN)\n",
                          std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
         }
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -35313,7 +35314,7 @@ int main(int argc, char** argv) {
             bool srv_have_tree = false;
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
-                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false);
+                                      strata::core::mtp_tree_on();
             const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
