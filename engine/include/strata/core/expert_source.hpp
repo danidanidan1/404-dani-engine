@@ -691,6 +691,21 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// 404-dani STRATA_ROUTE_MEMORY: which experts every token of the conversation routed, [token][layer][k] (0xffff = not
+    /// known).  `route_on` is set by the driver around a serial decode window whose row 0 sits at `route_pos`; a window that
+    /// runs as two token groups calls the dispatch twice per layer, so each layer counts its own rows.
+    std::vector<uint16_t> route_log;
+    int64_t route_layers = 0, route_k = 0, route_pos = 0;
+    bool route_on = false;
+    std::vector<int32_t> route_row;
+    void route_put(int64_t pos, int64_t layer, const int32_t* ids, int64_t n_tok, int64_t kk) {
+        if (route_layers <= 0 || kk != route_k || pos < 0 || layer < 0 || layer >= route_layers) return;
+        const size_t per = (size_t) (route_layers * route_k);
+        if (route_log.size() < (size_t) (pos + n_tok) * per) route_log.resize((size_t) (pos + n_tok + 1024) * per, (uint16_t) 0xffff);
+        for (int64_t t = 0; t < n_tok; ++t)
+            for (int64_t j = 0; j < kk; ++j)
+                route_log[(size_t) (pos + t) * per + (size_t) (layer * kk + j)] = (uint16_t) ids[t * kk + j];
+    }
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies

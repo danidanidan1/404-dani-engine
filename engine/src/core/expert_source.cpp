@@ -5978,6 +5978,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    if (d.route_on && d.layers < (int64_t) d.route_row.size()) {   // 404-dani: remember this window's routing
+        d.route_put(d.route_pos + d.route_row[(size_t) d.layers], d.layers, ids, n_tok, k);
+        d.route_row[(size_t) d.layers] += (int32_t) n_tok;
+    }
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;

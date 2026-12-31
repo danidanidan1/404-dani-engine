@@ -22061,6 +22061,54 @@ int main(int argc, char** argv) {
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             return snap;
         };
+        // 404-dani STRATA_ROUTE_MEMORY=1: while the reply repeats earlier text, the experts that text routed the last time are
+        // needed again.  The tier's next round counts the routes of the tokens that follow the repeat (`rm_ahead` of them),
+        // so their experts are copied into VRAM before a window asks for them.  Only the residency changes, never a result.
+        const auto rm_env = [](const char* n, double d) { const char* v = std::getenv(n); return v != nullptr && v[0] != '\0' ? std::atof(v) : d; };
+        const bool rm_on = rm_env("STRATA_ROUTE_MEMORY", 0) != 0 && !drive.d.usage.empty() && serial_windows && !multi_gpu;
+        const int rm_ahead = (int) rm_env("STRATA_ROUTE_MEMORY_AHEAD", 40), rm_min = std::max(2, (int) rm_env("STRATA_ROUTE_MEMORY_MATCH", 5));
+        const float rm_w = (float) rm_env("STRATA_ROUTE_MEMORY_WEIGHT", 4.0);
+        bool rm_now = false;   // this round of the tier works on a snapshot with the coming routes in it
+        int64_t rm_rounds = 0, rm_tokens = 0, rm_known = 0, rm_missing = 0;
+        if (rm_on) {
+            drive.d.route_layers = g.n_layers;
+            drive.d.route_k = g.n_expert_used;
+            drive.d.route_row.assign((size_t) g.n_layers, 0);
+            std::fprintf(stderr, "strata serve: STRATA_ROUTE_MEMORY=1: the experts of repeated text are loaded %d tokens ahead\n", rm_ahead);
+        }
+        auto rm_boost = [&](const std::vector<int32_t>& h, std::vector<float>& snap) -> bool {
+            const int64_t N = (int64_t) h.size();
+            if (N < rm_min + 1) return false;
+            int64_t src = -1;
+            int best = rm_min - 1;
+            for (int64_t e = N - 1; e >= rm_min; --e) {   // h[0, e) ends like h does; the longest match wins, then the latest
+                if (h[(size_t) e - 1] != h[(size_t) N - 1]) continue;
+                int m = 1;
+                while (m < 32 && m < e && h[(size_t) (e - 1 - m)] == h[(size_t) (N - 1 - m)]) ++m;
+                if (m > best) { best = m; src = e; if (m >= 32) break; }
+            }
+            if (src < 0) return false;
+            const size_t per = (size_t) (drive.d.route_layers * drive.d.route_k);
+            const int64_t have = (int64_t) (drive.d.route_log.size() / per);
+            bool any = false;
+            ++rm_rounds;
+            for (int64_t t = src; t < std::min(src + rm_ahead, std::min(N - 1, have)); ++t) {
+                ++rm_tokens;
+                const uint16_t* q = drive.d.route_log.data() + (size_t) t * per;
+                if (q[0] == 0xffff) continue;
+                ++rm_known;
+                for (int64_t l = 0; l < drive.d.route_layers; ++l)
+                    for (int64_t j = 0; j < drive.d.route_k; ++j) {
+                        const uint16_t e = q[(size_t) (l * drive.d.route_k + j)];
+                        if (e >= g.n_expert) continue;
+                        const size_t ix = (size_t) l * (size_t) g.n_expert + e;
+                        rm_missing += host_res[ix] < 0 ? 1 : 0;
+                        snap[ix] += rm_w;
+                        any = true;
+                    }
+            }
+            return any;
+        };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
@@ -22091,7 +22139,7 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                     // the admission's; the tier keeps the rest (no share there, or not pinned)
-                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+                    const bool fetched = !rm_now && drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
                     if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
                     cand.clear();
                     vict.clear();
@@ -22122,7 +22170,7 @@ int main(int argc, char** argv) {
                 std::vector<GlobalCand> gcands;
                 std::vector<GlobalVict> gvicts;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
-                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+                    const bool fetched = !rm_now && drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
                     if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
@@ -22177,7 +22225,7 @@ int main(int argc, char** argv) {
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                 // the admission's; the tier keeps the rest (no share there, or not pinned)
-                const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+                const bool fetched = !rm_now && drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
                 if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
                 cand.clear();
                 vict.clear();
@@ -23112,9 +23160,10 @@ int main(int argc, char** argv) {
         if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         }
-        if ((ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || prompt_warm_on) {
+        if ((ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || prompt_warm_on || rm_on) {
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
+                if (rm_on) drive.d.route_put(sp.routes_pos, l, ids, n / std::max<int64_t>(1, g.n_expert_used), g.n_expert_used);
                 if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f && !ram_adapt2.seed.empty()) {
                     const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
                     float* sd = ram_adapt2.seed.data() + l * g.n_expert;
@@ -36991,6 +37040,11 @@ int main(int argc, char** argv) {
                 };
                 if(!reserve_gen()){std::printf("ERR serial draft reservation\n");return 1;}
                 bool run_ok = false;
+                if (rm_on) {
+                    drive.d.route_on = !srv_round_tree;
+                    drive.d.route_pos = p;
+                    std::fill(drive.d.route_row.begin(), drive.d.route_row.end(), 0);
+                }
                 const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
                 auto verify_direct = [&] {
                     int d_rows[strata::kernels::kVerifyMaxT] = {};
@@ -37138,6 +37192,7 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (active_mtp().top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                drive.d.route_on = false;
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
@@ -37145,6 +37200,13 @@ int main(int argc, char** argv) {
                 if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     adapt_active_slots = 1;
                     auto usnap = snapshot_usage();
+                    rm_now = false;
+                    if (rm_on) {   // the text so far: committed, this window's accepted rows, and the token it ends with
+                        std::vector<int32_t> h(consumed);
+                        h.insert(h.end(), window.begin(), window.begin() + a + 1);
+                        h.push_back(outv[(size_t) a]);
+                        rm_now = rm_boost(h, usnap);
+                    }
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
                 bool commit_ok = false;
@@ -37674,6 +37736,11 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
+            }
+            if (rm_on && rm_rounds > 0) {
+                std::fprintf(stderr, "strata route memory: %lld rounds, %lld coming tokens, %lld with known routes, %lld routes not in VRAM yet\n",
+                             (long long) rm_rounds, (long long) rm_tokens, (long long) rm_known, (long long) rm_missing);
+                rm_rounds = rm_tokens = rm_known = rm_missing = 0;
             }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
